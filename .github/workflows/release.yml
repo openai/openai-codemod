@@ -1,0 +1,91 @@
+name: Draft CodeMod release
+
+on: workflow_dispatch
+
+permissions: {}
+
+concurrency: codemod-release
+
+jobs:
+  package:
+    if: github.repository == 'openai/openai-codemod' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Test, build and verify the marketplace ZIP
+        shell: bash
+        run: |
+          python3 tests/check-package.py --self-test
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          archive="$RUNNER_TEMP/release/openai-codemod.zip"
+          python3 scripts/package.py build --output "$archive"
+          python3 scripts/package.py verify --archive "$archive"
+          cp LICENSE "$RUNNER_TEMP/release/"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codemod-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  draft:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Create a draft for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          sha256sum -c SHA256SUMS
+          version=$(jq -er 'select(.plugin == "codemod" and .dirty == false and
+            .source_commit == env.GITHUB_SHA) | .version' RELEASE.json)
+          tag="v$version"
+
+          # An existing tag would override --target, even if it points to an older build.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs" || grep -Fxq "$tag" <<< "$releases"; then
+            echo "::error::A tag or release for $tag already exists. Review it before retrying."
+            exit 1
+          fi
+
+          flags=()
+          if [[ ${version%%+*} == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$tag" openai-codemod.zip SHA256SUMS RELEASE.json LICENSE \
+            --draft --target "$GITHUB_SHA" --title "CodeMod $version" "${flags[@]}" \
+            --notes-file - <<'NOTES'
+          Download `openai-codemod.zip` under **Assets**. GitHub's automatic source
+          archives contain the source tree and cannot be installed directly.
+
+          Extract the ZIP into a directory you plan to keep. From the parent of
+          the extracted `openai-codemod/` directory, run
+
+          ```sh
+          codex plugin marketplace add ./openai-codemod
+          codex plugin add codemod@openai-codemod
+          ```
+
+          Restart Codex and ask `@codemod help me start a migration for this repository`.
+          NOTES
+          echo "Before publishing, run the [workflow smoke test]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/WORKFLOW_SMOKE.md) on the draft ZIP." >> "$GITHUB_STEP_SUMMARY"
